@@ -49,6 +49,16 @@ function stripHardcodedDirname(filePath) {
   }
 }
 
+function assertNoExternalZodRequire(bundlePath, bundleName, contextNote) {
+  const content = fs.readFileSync(bundlePath, 'utf-8');
+  const match = content.match(/require\(\s*["']zod(?:\/[^"']*)?["']\s*\)/);
+  if (match) {
+    throw new Error(
+      `${bundleName} contains an unbundled ${match[0]} call. ${contextNote} See PR #2610 / issue #2437 for why zod must be inlined.`
+    );
+  }
+}
+
 async function buildHooks() {
   console.log('🔨 Building claude-mem hooks and worker service...\n');
 
@@ -142,9 +152,16 @@ async function buildHooks() {
       outfile: `${hooksDir}/${WORKER_SERVICE.name}.cjs`,
       minify: true,
       logLevel: 'error', // Suppress warnings (import.meta warning is benign)
+      // zod is inlined (~330 KB minified — v3 + v4 + v4-mini subpaths all
+      // pulled in transitively) so the worker bundle is self-contained even
+      // when the plugin cache ships without node_modules populated. See
+      // #2437 — every 13.x release regressed on this because the published
+      // cache could miss `node_modules/zod` and `require('zod/v3')` would
+      // die on every hook. The post-build assertion below catches accidental
+      // re-externalization. The remaining externals all have legitimate
+      // reasons to stay external (native bindings, large optional embedders).
       external: [
         'bun:sqlite',
-        'zod',
         'cohere-ai',
         'ollama',
         '@chroma-core/default-embed',
@@ -174,6 +191,12 @@ async function buildHooks() {
     const workerStats = fs.statSync(`${hooksDir}/${WORKER_SERVICE.name}.cjs`);
     console.log(`✓ worker-service built (${(workerStats.size / 1024).toFixed(2)} KB)`);
 
+    assertNoExternalZodRequire(
+      `${hooksDir}/${WORKER_SERVICE.name}.cjs`,
+      `${WORKER_SERVICE.name}.cjs`,
+      `The published plugin cache is not guaranteed to ship a populated node_modules/zod (every 13.x release regressed on this), so the worker bundle must resolve zod from within itself.`
+    );
+
     console.log(`\n🔧 Building server beta service...`);
     await build({
       entryPoints: [SERVER_BETA_SERVICE.source],
@@ -184,9 +207,9 @@ async function buildHooks() {
       outfile: `${hooksDir}/${SERVER_BETA_SERVICE.name}.cjs`,
       minify: true,
       logLevel: 'error',
+      // zod is inlined for the same reason as the worker bundle — see #2437.
       external: [
         'bun:sqlite',
-        'zod',
       ],
       define: {
         '__DEFAULT_PACKAGE_VERSION__': `"${version}"`
@@ -205,6 +228,12 @@ async function buildHooks() {
     fs.chmodSync(`${hooksDir}/${SERVER_BETA_SERVICE.name}.cjs`, 0o755);
     const serverBetaStats = fs.statSync(`${hooksDir}/${SERVER_BETA_SERVICE.name}.cjs`);
     console.log(`✓ server-beta-service built (${(serverBetaStats.size / 1024).toFixed(2)} KB)`);
+
+    assertNoExternalZodRequire(
+      `${hooksDir}/${SERVER_BETA_SERVICE.name}.cjs`,
+      `${SERVER_BETA_SERVICE.name}.cjs`,
+      `server-beta runs from the same plugin cache as the worker and must stay self-contained for the same reason.`
+    );
 
     console.log(`\n🔧 Building MCP server...`);
     await build({
@@ -291,7 +320,7 @@ async function buildHooks() {
       outfile: `${hooksDir}/${CONTEXT_GENERATOR.name}.cjs`,
       minify: true,
       logLevel: 'error',
-      external: ['bun:sqlite', 'zod'],
+      external: ['bun:sqlite'],
       define: {
         '__DEFAULT_PACKAGE_VERSION__': `"${version}"`
       },
@@ -302,6 +331,12 @@ async function buildHooks() {
 
     const contextGenStats = fs.statSync(`${hooksDir}/${CONTEXT_GENERATOR.name}.cjs`);
     console.log(`✓ context-generator built (${(contextGenStats.size / 1024).toFixed(2)} KB)`);
+
+    assertNoExternalZodRequire(
+      `${hooksDir}/${CONTEXT_GENERATOR.name}.cjs`,
+      `${CONTEXT_GENERATOR.name}.cjs`,
+      `context-generator is distributed from the same plugin cache and should not depend on an external node_modules/zod appearing at runtime.`
+    );
 
     console.log(`\n🔧 Building NPX CLI...`);
     const npxCliOutDir = 'dist/npx-cli';
