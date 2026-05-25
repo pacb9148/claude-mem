@@ -12,9 +12,19 @@ export interface GeneratorExitDependencies {
 }
 
 function isHardStopReason(reason: ActiveSession['abortReason']): boolean {
+  // `overflow` is intentionally NOT in this list any more. With
+  // prompt-field truncation in src/sdk/prompts.ts a 130k-char Read
+  // result no longer blows the context window, but if an oversized
+  // conversation history or some other residual cause still trips
+  // "prompt is too long" on the Claude side, falling through to the
+  // pending-work restart path keeps the queued observations alive
+  // (vs. the old behavior of clearing the entire pending batch).
+  // The RestartGuard caps the number of consecutive overflow → respawn
+  // cycles, so we can't end up in an infinite loop — if the offending
+  // observation keeps overflowing after restart, the guard trips and
+  // we clear pending then.
   return reason === 'shutdown' ||
     reason === 'restart-guard' ||
-    reason === 'overflow' ||
     reason === 'quota' ||
     (typeof reason === 'string' && reason.startsWith('quota:'));
 }
@@ -26,7 +36,8 @@ function isHardStopReason(reason: ActiveSession['abortReason']): boolean {
  *
  * Behavior:
  *   1. Always: ensure SDK subprocess is dead.
- *   2. Hard-stop reasons (shutdown / restart-guard / overflow / quota): clear pending rows for the session and finalize.
+ *   2. Hard-stop reasons (shutdown / restart-guard / quota): clear pending rows for the session and finalize.
+ *      Note: 'overflow' is intentionally NOT a hard stop — see isHardStopReason for rationale.
  *   3. Otherwise (idle / natural completion):
  *        - If 0 pending → finalize.
  *        - If pending > 0 and restart guard allows → respawn with backoff.
