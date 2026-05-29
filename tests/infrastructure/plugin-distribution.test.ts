@@ -126,6 +126,28 @@ describe('Plugin Distribution - hooks.json Integrity', () => {
       expect(command.indexOf(cachePath)).toBeLessThan(command.indexOf(marketplacesPath));
     }
   });
+
+  it('should have a Stop hook command that always returns valid JSON (#2446)', () => {
+    const hooksPath = path.join(projectRoot, 'plugin/hooks/hooks.json');
+    const parsed = JSON.parse(readFileSync(hooksPath, 'utf-8'));
+    const stopHooks: any[] = parsed.hooks['Stop'] ?? [];
+
+    const commandHooks = stopHooks.flatMap((matcher: any) =>
+      (matcher.hooks ?? []).filter((h: any) => h.type === 'command')
+    );
+
+    expect(commandHooks.length).toBeGreaterThan(0);
+    const summarizeStopHook = commandHooks.find((h: any) =>
+      h.command?.includes('scripts/bun-runner.js') &&
+      h.command?.includes('hook claude-code summarize > /dev/null 2>&1; echo ')
+    );
+
+    expect(summarizeStopHook).toBeDefined();
+    expect(summarizeStopHook.command).toContain('hook claude-code summarize > /dev/null 2>&1');
+    const echoedJsonMatch = summarizeStopHook.command.match(/echo '(\{.+\})'$/);
+    expect(echoedJsonMatch).toBeTruthy();
+    expect(JSON.parse(echoedJsonMatch![1])).toEqual({ continue: true });
+  });
 });
 
 describe('Plugin Distribution - Startup Root Resolution', () => {
