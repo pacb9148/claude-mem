@@ -10,6 +10,10 @@ const IS_WINDOWS = process.platform === 'win32';
 const __bun_runner_dirname = dirname(fileURLToPath(import.meta.url));
 const RESOLVED_PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || resolve(__bun_runner_dirname, '..');
 
+const BUN_INSTALL_ARGS = Object.freeze(['install', '--production']);
+const BUN_INSTALL_TIMEOUT_MS = 30_000;
+const BUN_RUNNER_LOG_PREFIX = '[bun-runner]';
+
 function fixBrokenScriptPath(argPath) {
   if (argPath.startsWith('/scripts/') && !existsSync(argPath)) {
     const fixedPath = join(RESOLVED_PLUGIN_ROOT, argPath);
@@ -92,6 +96,60 @@ if (!bunPath) {
   console.error('After installation, restart your terminal.');
   process.exit(1);
 }
+
+// Ensure plugin runtime dependencies are installed (e.g. zod).
+// The plugin marketplace extracts files but does not run `bun install`,
+// so node_modules may be missing on fresh installs (gh #2637, #2640).
+function ensurePluginDependencies(pluginRoot) {
+  const pkgPath = join(pluginRoot, 'package.json');
+  if (!existsSync(pkgPath)) return;
+
+  // Guard on node_modules (package-manager marker) rather than a specific
+  // package so the check stays correct if zod is later removed/renamed.
+  const nodeModulesPath = join(pluginRoot, 'node_modules');
+  if (existsSync(nodeModulesPath)) return;
+
+  // First-run install is blocking (hook critical path). Surface a progress
+  // line so the user understands the hang is auto-install, not a freeze
+  // (gh #2644 review nit).
+  console.error(`${BUN_RUNNER_LOG_PREFIX} installing plugin dependencies (first run, one-time)...`);
+
+  let result;
+  try {
+    result = spawnSync(bunPath, BUN_INSTALL_ARGS, {
+      cwd: pluginRoot,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: BUN_INSTALL_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  } catch (err) {
+    const reason = err && err.message ? err.message : String(err);
+    console.error(`${BUN_RUNNER_LOG_PREFIX} bun install threw (${reason}); worker may crash with missing module errors`);
+    return;
+  }
+
+  // spawnSync does not throw on a failed child — surface .error (ENOENT,
+  // ETIMEDOUT, etc.), a non-zero exit, or signal-killed termination (SIGKILL
+  // from the OOM killer, SIGTERM, etc. — in that case .status is null AND
+  // .error is undefined, only .signal is set) so the user knows auto-install
+  // was attempted but failed (gh #2644 review).
+  const killedBySignal = result.status === null && !!result.signal;
+  const nonZeroExit = result.status !== null && result.status !== 0;
+  if (result.error || nonZeroExit || killedBySignal) {
+    let reason;
+    if (result.error) {
+      reason = result.error.message;
+    } else if (killedBySignal) {
+      reason = `killed by ${result.signal}`;
+    } else {
+      reason = `exit ${result.status}`;
+    }
+    console.error(`${BUN_RUNNER_LOG_PREFIX} bun install failed (${reason}); worker may crash with missing module errors`);
+  }
+}
+
+ensurePluginDependencies(RESOLVED_PLUGIN_ROOT);
 
 function collectStdin() {
   return new Promise((resolve) => {
