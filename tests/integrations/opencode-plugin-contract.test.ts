@@ -4,7 +4,8 @@ import {
   parseSearchResponse,
   REGISTERED_OPENCODE_HOOKS,
   REAL_OPENCODE_EVENT_TYPES,
-} from "../../src/integrations/opencode-plugin/index";
+} from "../../src/integrations/opencode-plugin/plugin";
+import * as pluginEntryModule from "../../src/integrations/opencode-plugin/index";
 
 /**
  * Regression guard for plan-08 (OpenCode event-contract correctness).
@@ -91,6 +92,23 @@ describe("OpenCode plugin event contract", () => {
     }
   });
 
+  it("build entry exports only functions (OpenCode loader contract)", () => {
+    // OpenCode's plugin loader iterates over EVERY export of the module and
+    // throws TypeError("Plugin export is not a function") on the first export
+    // that is not a function (or an object exposing a `server` function),
+    // aborting the whole plugin. The build entry (index) must therefore export
+    // ONLY the plugin factory. Re-exporting the non-function contract constants
+    // here is what previously broke real OpenCode loading (silent zero capture).
+    const exportedValues = Object.values(pluginEntryModule);
+    expect(exportedValues.length).toBeGreaterThan(0);
+    for (const [name, value] of Object.entries(pluginEntryModule)) {
+      expect(
+        typeof value === "function",
+        `build-entry export "${name}" must be a function (OpenCode rejects non-function exports)`,
+      ).toBe(true);
+    }
+  });
+
   it("posts observations to the worker via tool.execute.after", async () => {
     const posts: Array<{ url: string; body: unknown }> = [];
     const originalFetch = globalThis.fetch;
@@ -121,6 +139,42 @@ describe("OpenCode plugin event contract", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("awaits its worker POSTs so capture survives a short-lived process", async () => {
+    // Reliability guard: OpenCode awaits hook handlers, so the hook must await
+    // its worker POSTs — otherwise a one-shot `opencode run` exits before the
+    // un-awaited fetch flushes and the observation is silently lost. We give
+    // each fetch a real async gap; a fire-and-forget hook would resolve with
+    // POSTs still in flight (settled < started), an awaiting hook resolves only
+    // once every POST it issued has settled.
+    let started = 0;
+    let settled = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      started += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      settled += 1;
+      return new Response(JSON.stringify({ status: "queued" }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const plugin = await ClaudeMemPlugin(pluginCtx);
+      await plugin["tool.execute.after"](
+        { tool: "read", sessionID: "ses_await", callID: "c1" },
+        { title: "Read", output: "x", metadata: {}, args: {} },
+      );
+
+      // init + observation
+      expect(started).toBeGreaterThanOrEqual(2);
+      expect(
+        settled,
+        "every worker POST must have settled before the hook resolved (no fire-and-forget)",
+      ).toBe(started);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
 });
 
 describe("OpenCode search client response-shape contract", () => {
